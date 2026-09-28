@@ -11,6 +11,10 @@ on:
         description: "Max videos to upload this run"
         required: false
         default: "60"
+      date_fix_limit:
+        description: "Max already-uploaded titles to convert to Hebrew date this run"
+        required: false
+        default: "40"
   schedule:
     - cron: "0 3 * * *"    # 06:00 Israel
     - cron: "0 9 * * *"    # 12:00 Israel - אחרי איפוס מכסת ההעלאות של יוטיוב
@@ -21,6 +25,8 @@ jobs:
 
     runs-on: ubuntu-latest
     steps:
+      - name: install python deps
+        run: pip install --quiet pyluach
       - name: download finished mp4s from Drive and upload to YouTube
         env:
           DCID: ${{ secrets.DRIVE_CLIENT_ID }}
@@ -33,6 +39,28 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, json, re, urllib.request, urllib.error, urllib.parse
+          from pyluach import dates as hebdates
+
+          def to_hebrew_date(iso_date):
+              # iso_date: "YYYY-MM-DD" (לועזי) -> מחרוזת תאריך עברי, למשל "ט״ז טבת תשפ״ו"
+              try:
+                  y, m, d = (int(x) for x in iso_date.split("-"))
+                  return hebdates.GregorianDate(y, m, d).to_heb().hebrew_date_string()
+              except Exception:
+                  return None
+
+          def build_title(heb, clean):
+              # יוסף (28/09/2026): בכותרת יוטיוב תאריך עברי, לא לועזי - כמו הכיתוב שבתוך הסרטון.
+              # התקרה של יוטיוב היא 100 תווים - מקצרים את הכותרת, לא את התאריך,
+              # אחרת חיתוך עיוור בסוף יאכל דווקא את התאריך והתיקון ייראה כאילו לא תפס.
+              clean = (clean or "").strip()
+              if not heb:
+                  return clean[:100]
+              prefix = "%s - " % heb
+              return (prefix + clean)[:100] if len(prefix) < 100 else prefix[:100]
+
+          def strip_gregorian(t):
+              return re.sub(r"^\d{4}-\d{2}-\d{2} - ", "", t or "").strip()
 
           DCID, DCSEC, DRTOK = os.environ["DCID"], os.environ["DCSEC"], os.environ["DRTOK"]
           YCID, YCSEC, YRTOK = os.environ["YCID"], os.environ["YCSEC"], os.environ["YRTOK"]
@@ -368,7 +396,7 @@ jobs:
           for i, f in enumerate(todo):
               date, title, fid = parse_name(f["name"])
               title = clean_title(title)
-              full_title = ("%s - %s" % (date, title)) if date else title
+              full_title = build_title(to_hebrew_date(date) if date else None, title)
               category = cat_by_id.get(fid, "כללי")
               dt_citation = dt_citation_by_id.get(fid)
               print("[%d/%d] (%s) %s" % (i + 1, len(todo), category, full_title), flush=True)
@@ -384,7 +412,9 @@ jobs:
                       add_to_playlist(pl_id, vid)
                   except Exception as e:
                       print("  (playlist add failed, video still uploaded):", e, flush=True)
-                  manifest[f["id"]] = {"video_id": vid, "title": full_title, "category": category, "publish_at": publish_at, "dt_citation": dt_citation}
+                  manifest[f["id"]] = {"video_id": vid, "title": full_title, "category": category,
+                                       "publish_at": publish_at, "dt_citation": dt_citation,
+                                       "src_date": date, "clean_title": title, "heb_date_done": True}
                   save_manifest()
                   print("  -> uploaded https://youtu.be/%s (playlist: %s, publishes: %s)" % (vid, category, publish_at), flush=True)
                   ok += 1
@@ -413,6 +443,8 @@ jobs:
 
     runs-on: ubuntu-latest
     steps:
+      - name: install python deps
+        run: pip install --quiet pyluach
       - name: pick up locally-written title+description (from real transcripts) and push them to YouTube
         env:
           DCID: ${{ secrets.DRIVE_CLIENT_ID }}
@@ -421,6 +453,7 @@ jobs:
           YCID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YCSEC: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YRTOK: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          DATE_FIX_LIMIT: ${{ github.event.inputs.date_fix_limit || '40' }}
         run: |
           python3 - <<'PY'
           # No Gemini here (08/09/2026 - Yosef: "Gemini עולה כסף", correctly caught that I'd
@@ -435,6 +468,24 @@ jobs:
           # only work is: check for such a file per still-unrefined video, and if present, push
           # it to YouTube via videos.update (that part works fine from Actions).
           import os, json, re, html, urllib.request, urllib.error, urllib.parse
+          from pyluach import dates as hebdates
+
+          def to_hebrew_date(iso_date):
+              try:
+                  y, m, d = (int(x) for x in iso_date.split("-"))
+                  return hebdates.GregorianDate(y, m, d).to_heb().hebrew_date_string()
+              except Exception:
+                  return None
+
+          def build_title(heb, clean):
+              clean = (clean or "").strip()
+              if not heb:
+                  return clean[:100]
+              prefix = "%s - " % heb
+              return (prefix + clean)[:100] if len(prefix) < 100 else prefix[:100]
+
+          def strip_gregorian(t):
+              return re.sub(r"^\d{4}-\d{2}-\d{2} - ", "", t or "").strip()
 
           DCID, DCSEC, DRTOK = os.environ["DCID"], os.environ["DCSEC"], os.environ["DRTOK"]
           YCID, YCSEC, YRTOK = os.environ["YCID"], os.environ["YCSEC"], os.environ["YRTOK"]
@@ -516,6 +567,23 @@ jobs:
           # real transcript and uploads it as a plain .txt file to Drive's "_תמלולים" folder.
           # This job just reads whatever's there - Drive/YouTube-API/Gemini all work fine
           # from Actions, only the caption fetch itself needed a residential IP.
+          READY_FOLDER_NAME = "מוכן להעלאה ליוטיוב"
+          _ready_folder = next((f for f in root_children if f["name"] == READY_FOLDER_NAME), None)
+          _date_by_driveid = {}
+          if _ready_folder:
+              for f in list_children(_ready_folder["id"]):
+                  m = re.match(r"^(\d{4}-\d{2}-\d{2}) - (.+) \[(\d+)\]\.mp4$", f["name"])
+                  if m:
+                      _date_by_driveid[f["id"]] = m.group(1)
+
+          def src_date_for(drive_id, info):
+              # עדיפות לשדה שנשמר בהעלאה; לישנים שאין בהם - משם הקובץ בדרייב.
+              d = info.get("src_date") or _date_by_driveid.get(drive_id)
+              if not d:
+                  m = re.match(r"^(\d{4}-\d{2}-\d{2}) - ", info.get("title") or "")
+                  d = m.group(1) if m else None
+              return d
+
           TRANSCRIPTS_FOLDER_NAME = "_תמלולים"
           _transcripts_folder = next((f for f in root_children if f["name"] == TRANSCRIPTS_FOLDER_NAME), None)
           _transcripts_by_video = {}
@@ -557,7 +625,8 @@ jobs:
                       info["refine_status"] = "done"
                       continue
                   snippet = items[0]["snippet"]
-                  snippet["title"] = title[:100]
+                  _heb = to_hebrew_date(src_date_for(fid, info)) if src_date_for(fid, info) else None
+                  snippet["title"] = build_title(_heb, title)
                   full_description = description + "\n\nהרב אבשלום שניידר - מכון להב מפיו יצא\nמקור: קול הלשון\n\nהועלה אוטומטית."
                   # שיעורי "ספר דעת תבונות" - שמור את מיקום האות/סימן שנקבע בשעת ההעלאה גם
                   # אחרי שהתיאור נדרס מהתמלול (יוסף ביקש שזה לא ילך לאיבוד).
@@ -567,7 +636,9 @@ jobs:
                   snippet["description"] = full_description
                   yt_put("https://www.googleapis.com/youtube/v3/videos?part=snippet", {"id": vid, "snippet": snippet})
                   info["refine_status"] = "done"
-                  info["title"] = title
+                  info["title"] = snippet["title"]
+                  info["clean_title"] = title
+                  info["heb_date_done"] = True
                   refined += 1
                   print("  [%s] refined from real transcript -> %s" % (vid, title), flush=True)
               except Exception as e:
@@ -576,5 +647,58 @@ jobs:
               save_manifest()
 
           print("refine_metadata done: checked=%d refined=%d failed=%d" % (checked, refined, failed), flush=True)
+
+          # ---- תיקון-רטרו (28/09/2026, בקשת יוסף) ----
+          # כל הסרטונים שהועלו עד היום נושאים תאריך לועזי בכותרת (או, אם כבר עברו refine,
+          # בלי תאריך כלל). עוברים עליהם ומחליפים לתאריך עברי, בקצב מוגבל כדי
+          # לא לשרוף את מכסת ה-API על חשבון ההעלאות היומיות (videos.update = 50 יחידות).
+          # מסתיים מעצמו כשאין יותר מה לתקן (heb_date_done=True על כולם).
+          FIX_LIMIT = int(os.environ.get("DATE_FIX_LIMIT") or 40)
+          pending = [(k, v) for k, v in manifest.items()
+                     if v.get("video_id") and not v.get("heb_date_done")]
+          fixed, fix_failed, skipped = 0, 0, 0
+          print("hebrew-date title fix: pending=%d, this run<=%d" % (len(pending), FIX_LIMIT), flush=True)
+          for drive_id, info in pending[:FIX_LIMIT]:
+              vid = info["video_id"]
+              try:
+                  d = src_date_for(drive_id, info)
+                  heb = to_hebrew_date(d) if d else None
+                  if not heb:
+                      # אין מקור לתאריך - לא לנסות שוב בכל ריצה.
+                      info["heb_date_done"] = "no-date"
+                      skipped += 1
+                      continue
+                  cur = yt_get("https://www.googleapis.com/youtube/v3/videos?part=snippet&id=%s" % vid)
+                  items = cur.get("items", [])
+                  if not items:
+                      info["heb_date_done"] = "gone"
+                      skipped += 1
+                      continue
+                  snippet = items[0]["snippet"]
+                  # הכותרת הנקייה = מה שביוטיוב עכשיו בלי תחילית תאריך לועזי.
+                  # לוקחים מיוטיוב ולא מהמניפסט, כדי לא לדרוס עריכה ידנית שיוסף עשה שם.
+                  clean = info.get("clean_title") or strip_gregorian(snippet.get("title"))
+                  want = build_title(heb, clean)
+                  if snippet.get("title") == want:
+                      info["heb_date_done"] = True
+                      info["title"] = want
+                      skipped += 1
+                      continue
+                  snippet["title"] = want
+                  yt_put("https://www.googleapis.com/youtube/v3/videos?part=snippet",
+                         {"id": vid, "snippet": snippet})
+                  info["title"] = want
+                  info["clean_title"] = clean
+                  info["src_date"] = d
+                  info["heb_date_done"] = True
+                  fixed += 1
+                  print("  [%s] date -> hebrew" % vid, flush=True)
+              except Exception as e:
+                  print("  [%s] date fix FAILED:" % vid, e, flush=True)
+                  fix_failed += 1
+              save_manifest()
+          save_manifest()
+          print("hebrew-date title fix done: fixed=%d skipped=%d failed=%d remaining=%d"
+                % (fixed, skipped, fix_failed, max(0, len(pending) - FIX_LIMIT)), flush=True)
           PY
 
