@@ -35,7 +35,10 @@ jobs:
           YCID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YCSEC: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YRTOK: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-          LIMIT: ${{ github.event.inputs.ready_upload_limit || '60' }}
+          # חלוקת מכסה (יוסף, 07/10/2026): ~10 העלאות ב-24 שעות מתגלגלות לכל הערוץ.
+          # השיעורים מקבלים 7, רק בריצת 09:00 UTC; 3 נשארים לשורטים (סוכן מקומי).
+          # ריצות 03:00/17:00 לא מעלות (רק מעדנות כותרות), אחרת הן אוכלות את מקומות השורטים.
+          LIMIT: ${{ github.event.inputs.ready_upload_limit || (github.event.schedule == '0 9 * * *' && '7' || '0') }}
         run: |
           python3 - <<'PY'
           import os, json, re, urllib.request, urllib.error, urllib.parse
