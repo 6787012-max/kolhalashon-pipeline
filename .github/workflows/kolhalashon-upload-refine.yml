@@ -11,6 +11,10 @@ on:
         description: "Max videos to upload this run"
         required: false
         default: "60"
+      frames_limit:
+        description: "Max frames to prepare this run (prepare_frames)"
+        required: false
+        default: "20"
       date_fix_limit:
         description: "Max already-uploaded titles to convert to Hebrew date this run"
         required: false
@@ -705,3 +709,349 @@ jobs:
                 % (fixed, skipped, fix_failed, max(0, len(pending) - FIX_LIMIT)), flush=True)
           PY
 
+  prepare_frames:
+    needs: refine_metadata
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install python deps
+        run: pip install --quiet pillow pyluach
+      - name: font from this repo (Heebo ExtraBold, OFL)
+        run: |
+          mkdir -p fonts
+          cp assets/fonts/Heebo-ExtraBold.ttf fonts/Heebo-ExtraBold.ttf
+      - name: "generate ready-to-render transparent date-only overlays, organized by topic (v4 - logo+category+animation now live in a shared per-category asset)"
+        env:
+          DCID: ${{ secrets.DRIVE_CLIENT_ID }}
+          DCSEC: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          DRTOK: ${{ secrets.DRIVE_REFRESH_TOKEN }}
+          LIMIT: ${{ github.event.inputs.frames_limit || '20' }}
+        run: |
+          python3 - <<'PY'
+          import os, json, re, io, time, urllib.request, urllib.error, urllib.parse
+          from PIL import Image, ImageDraw, ImageFont
+          from pyluach import dates as hebdates
+
+          RETRY_WAITS = [20, 40, 60, 80, 100]
+
+          def ulopen(req, *a, **kw):
+              # Drive rate limit: HTTP 403 with 'rateLimitExceeded' (body) or HTTP 429.
+              # Wait 20,40,60,80,100 s and retry, up to 6 attempts in total.
+              for attempt in range(6):
+                  try:
+                      return urllib.request.urlopen(req, *a, **kw)
+                  except urllib.error.HTTPError as e:
+                      raw = e.read()
+                      e.fp = io.BytesIO(raw)  # keep the body readable for the caller's error print
+                      body = raw.decode("utf-8", "replace")
+                      limited = e.code == 429 or (e.code == 403 and "ateLimitExceeded" in body)
+                      if not limited or attempt == 5:
+                          raise
+                      wait = RETRY_WAITS[attempt]
+                      print("drive rate limit (HTTP %d), waiting %ds, attempt %d/6" % (e.code, wait, attempt + 1), flush=True)
+                      time.sleep(wait)
+
+          def to_hebrew_date(iso_date):
+              # iso_date: "YYYY-MM-DD" (לועזי) -> מחרוזת תאריך עברי, למשל "ט״ז טבת תשפ״ו"
+              try:
+                  y, m, d = (int(x) for x in iso_date.split("-"))
+                  return hebdates.GregorianDate(y, m, d).to_heb().hebrew_date_string()
+              except Exception:
+                  return None
+
+          DCID, DCSEC, DRTOK = os.environ["DCID"], os.environ["DCSEC"], os.environ["DRTOK"]
+          LIMIT = int(os.environ.get("LIMIT") or 40)
+          RAV_ID = 995449
+          ROOT_FOLDER_NAME = "הרב אבשלום שניידר - קול הלשון"
+          FRAMES_FOLDER_NAME = "פריימים מוכנים לעריכה מקומית"
+          MANIFEST_NAME = "_frames_prepared.json"
+          W, H = 1600, 900
+
+          _LTR = re.compile(r"[0-9A-Za-z][0-9A-Za-z.\-/:]*")
+          def rtl(s):
+              toks, i = [], 0
+              for m in _LTR.finditer(s):
+                  if m.start() > i:
+                      toks += list(s[i:m.start()])
+                  toks.append(m.group(0))
+                  i = m.end()
+              if i < len(s):
+                  toks += list(s[i:])
+              flip = {'(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{'}
+              toks = [flip.get(t, t) if len(t) == 1 else t for t in toks]
+              return "".join(reversed(toks))
+
+          def safe(s):
+              return re.sub(r'[\\/:*?"<>|]', "_", s)[:120]
+
+          def clean_title(t):
+              return re.sub(r'^REC_\d+\s*', '', t or '').strip()
+
+          # עיצוב v4 (08/09/2026): הלוגו+שם-הקטגוריה+האנימציה כבר קבועים מראש בקליפ
+          # "_רקעי_כיתוב_קטגוריה/<category>.mov" (נבנה פעם אחת ל-30 הקטגוריות
+          # האמיתיות של קול הלשון - CatDesc2, לא הקיבוץ הגס הישן CatDesc1). ה-job
+          # הזה בונה עכשיו רק פריים שקוף-כמעט-לגמרי עם התאריך העברי הפרטני
+          # לשיעור, בדיוק באותו מיקום ששמור בקליפ-הקטגוריה (אותו חישוב פריסה
+          # בדיוק - CAT_SIZES/CAT_MARGIN/CAT_MAX_LINES - כדי שהתאריך יישב במקום
+          # הנכון מתחת לכיתוב הקטגוריה בלי לחשב את הקטגוריה מחדש כאן).
+          CAT_SIZES = [150, 130, 112, 96, 84, 72]
+          CAT_MAX_LINES = 3
+          CAT_MARGIN = 110
+          DATE_PILL_H = 56
+          DATE_GAP = 18
+
+          def _wrap_words(words, font, draw, max_w):
+              lines, cur = [], []
+              for w in words:
+                  trial = cur + [w]
+                  t = rtl(" ".join(trial))
+                  width = draw.textbbox((0, 0), t, font=font)[2]
+                  if width <= max_w or not cur:
+                      cur = trial
+                  else:
+                      lines.append(" ".join(cur))
+                      cur = [w]
+              if cur:
+                  lines.append(" ".join(cur))
+              return lines
+
+          def _fit_category(category, draw):
+              max_w = W - 2 * CAT_MARGIN
+              words = category.split(" ")
+              for size in CAT_SIZES:
+                  font = ImageFont.truetype("fonts/Heebo-ExtraBold.ttf", size, layout_engine=ImageFont.Layout.BASIC)
+                  lines = _wrap_words(words, font, draw, max_w)
+                  if len(lines) <= CAT_MAX_LINES:
+                      return font, lines, size
+              font = ImageFont.truetype("fonts/Heebo-ExtraBold.ttf", CAT_SIZES[-1], layout_engine=ImageFont.Layout.BASIC)
+              return font, _wrap_words(words, font, draw, max_w), CAT_SIZES[-1]
+
+          def build_date_pill(category, heb_date):
+              img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+              gold = (196, 164, 90)
+              draw = ImageDraw.Draw(img, "RGBA")
+              if not heb_date:
+                  return img
+
+              _, lines, cat_size = _fit_category(category, draw)
+              line_h = int(cat_size * 1.15)
+              total_h = line_h * len(lines)
+              bottom_pad = 80
+              y0 = H - bottom_pad - total_h
+              title_area_top = y0 - (DATE_PILL_H + DATE_GAP)
+
+              date_font = ImageFont.truetype("fonts/Heebo-ExtraBold.ttf", 30, layout_engine=ImageFont.Layout.BASIC)
+              dt = rtl(heb_date)
+              bbox = draw.textbbox((0, 0), dt, font=date_font)
+              tw = bbox[2] - bbox[0]
+              pad_x, pad_y = 22, 8
+              draw.rounded_rectangle(
+                  [(W - tw) / 2 - pad_x, title_area_top - pad_y, (W + tw) / 2 + pad_x, title_area_top + 40 + pad_y],
+                  radius=10, fill=(6, 8, 16, 210))
+              x = (W - tw) / 2
+              draw.text((x, title_area_top), dt, font=date_font, fill=gold)
+              return img
+
+          def get_token():
+              body = urllib.parse.urlencode({
+                  "client_id": DCID, "client_secret": DCSEC,
+                  "refresh_token": DRTOK, "grant_type": "refresh_token"}).encode()
+              return json.load(ulopen(
+                  "https://oauth2.googleapis.com/token", body, timeout=60))["access_token"]
+
+          DT = get_token()
+
+          def drive_get(url):
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + DT})
+              return json.load(ulopen(req, timeout=60))
+
+          def drive_post(url, obj):
+              body = json.dumps(obj).encode()
+              req = urllib.request.Request(url, data=body, headers={
+                  "Authorization": "Bearer " + DT, "Content-Type": "application/json; charset=UTF-8"})
+              return json.load(ulopen(req, timeout=60))
+
+          def list_children(fid):
+              out, pt = [], None
+              while True:
+                  u = ("https://www.googleapis.com/drive/v3/files?q="
+                       + urllib.parse.quote("'%s' in parents and trashed=false" % fid)
+                       + "&fields=files(id,name),nextPageToken&pageSize=1000")
+                  if pt:
+                      u += "&pageToken=" + pt
+                  r = drive_get(u)
+                  out += r.get("files", [])
+                  pt = r.get("nextPageToken")
+                  if not pt:
+                      return out
+
+          # root folder + existing mp3s
+          q = "name='%s' and mimeType='application/vnd.google-apps.folder' and trashed=false" % ROOT_FOLDER_NAME
+          r = drive_get("https://www.googleapis.com/drive/v3/files?q=" + urllib.parse.quote(q) + "&fields=files(id,name)")
+          if not r.get("files"):
+              print("no drive folder yet, nothing to do")
+              raise SystemExit(0)
+          root_id = r["files"][0]["id"]
+          root_children = list_children(root_id)
+          mp3s = [f for f in root_children if f["name"].lower().endswith(".mp3")]
+
+          # frames output folder (+ manifest lives here)
+          frames_folder = next((f for f in root_children if f["name"] == FRAMES_FOLDER_NAME), None)
+          frames_id = frames_folder["id"] if frames_folder else drive_post(
+              "https://www.googleapis.com/drive/v3/files",
+              {"name": FRAMES_FOLDER_NAME, "mimeType": "application/vnd.google-apps.folder", "parents": [root_id]})["id"]
+          frames_children = list_children(frames_id)
+          by_name_top = {f["name"]: f for f in frames_children}
+
+          manifest = {}
+          manifest_file_id = None
+          if MANIFEST_NAME in by_name_top:
+              manifest_file_id = by_name_top[MANIFEST_NAME]["id"]
+              req = urllib.request.Request(
+                  "https://www.googleapis.com/drive/v3/files/%s?alt=media" % manifest_file_id,
+                  headers={"Authorization": "Bearer " + DT})
+              manifest = json.load(ulopen(req, timeout=60))
+          print("already prepared:", len(manifest))
+
+          # rebuild FileId -> category map straight from Kol HaLashon (source of truth).
+          # Also keep the RAW (un-sanitized) title here: the mp3 filename went through
+          # safe() which turns '"' into '_' (Windows can't have '"' in a filename) - real
+          # lecture titles often use gershayim for Hebrew numeral abbreviations (e.g. נ"ב),
+          # so parsing the title back out of the filename bakes '_' into the caption image
+          # wherever a gershayim/geresh used to be. Only the filename needs sanitizing;
+          # the caption text should use the real title from the API.
+          cat_by_id = {}
+          title_by_id = {}
+          from_row, page = 0, 100
+          while True:
+              body = json.dumps({
+                  "QueryType": -1, "LangID": -1, "MasechetID": -1, "DafNo": -1,
+                  "MasechetIDY": -1, "DafNoY": -1, "MoedID": -1, "ParashaID": -1,
+                  "EnglishDisplay": False, "MasechetIDYOz": -1, "DafNoYOz": -1,
+                  "FromRow": from_row, "NumOfRows": page,
+                  "PrefferedLanguage": -1, "SearchOrder": 4,
+                  "FiltersArray": [], "GeneralID": RAV_ID, "CustomBool": False,
+                  "activefilterType": "all"
+              }).encode()
+              req = urllib.request.Request(
+                  "https://www.kolhalashon.com/api/Search/WebSite_GetRavShiurim/",
+                  data=body, headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36",
+                      "Referer": "https://www.kolhalashon.com/he/regularSite/ravs/%d" % RAV_ID,
+                      "Origin": "https://www.kolhalashon.com"})
+              batch = json.load(ulopen(req, timeout=60))
+              if not batch:
+                  break
+              for s in batch:
+                  # v4 (08/09/2026): CatDesc2 עשיר בהרבה מ-CatDesc1 (30 נושאים
+                  # אמיתיים לעומת 3-4 גסים) - יוסף אישר במפורש ("איך שקול הלשון
+                  # מחלקים זה מעולה"). נפילה ל-CatDesc1 ואז "כללי" אם חסר.
+                  cat2 = (s.get("CatDesc2") or "").strip()
+                  cat_by_id[s["FileId"]] = safe(cat2 or s.get("CatDesc1") or "כללי")
+                  title_by_id[s["FileId"]] = clean_title(s.get("TitleHebrew"))
+              from_row += page
+              if len(batch) < page:
+                  break
+          print("category map size:", len(cat_by_id))
+
+          def parse_name(name):
+              m = re.match(r"^(\d{4}-\d{2}-\d{2}) - (.+) \[(\d+)\]\.mp3$", name)
+              if not m:
+                  return None, name.rsplit(".", 1)[0], None
+              return m.group(1), m.group(2), int(m.group(3))
+
+          todo = [f for f in mp3s if f["id"] not in manifest]
+          print("mp3 total=%d, new to prepare=%d" % (len(mp3s), len(todo)))
+          todo = todo[:LIMIT]
+
+          def upload_to_drive(local_path, name, parent, mime):
+              size = os.path.getsize(local_path)
+              meta = json.dumps({"name": name, "parents": [parent]}).encode()
+              req = urllib.request.Request(
+                  "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
+                  meta, {"Authorization": "Bearer " + DT,
+                         "Content-Type": "application/json; charset=UTF-8",
+                         "X-Upload-Content-Type": mime,
+                         "X-Upload-Content-Length": str(size)})
+              sess = ulopen(req, timeout=120).headers["Location"]
+              CH = 8 << 20
+              sent = 0
+              with open(local_path, "rb") as fh:
+                  while sent < size:
+                      data = fh.read(CH)
+                      end = sent + len(data) - 1
+                      put = urllib.request.Request(sess, data, method="PUT")
+                      put.add_header("Content-Range", "bytes %d-%d/%d" % (sent, end, size))
+                      try:
+                          resp = ulopen(put, timeout=300)
+                          json.load(resp)
+                          sent = size
+                      except urllib.error.HTTPError as e:
+                          if e.code != 308:
+                              print(e.read().decode("utf-8", "replace")[:500])
+                              raise
+                          sent = end + 1
+
+          def save_manifest():
+              body = json.dumps(manifest, ensure_ascii=False).encode()
+              if manifest_file_id:
+                  req = urllib.request.Request(
+                      "https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=media" % manifest_file_id,
+                      data=body, method="PATCH",
+                      headers={"Authorization": "Bearer " + DT, "Content-Type": "application/json; charset=UTF-8"})
+                  ulopen(req, timeout=60)
+              else:
+                  meta = json.dumps({"name": MANIFEST_NAME, "parents": [frames_id]}).encode()
+                  boundary = "xxxxKolHalashonBoundaryxxxx"
+                  multipart = (
+                      ("--%s\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" % boundary).encode()
+                      + meta + b"\r\n"
+                      + ("--%s\r\nContent-Type: application/json\r\n\r\n" % boundary).encode()
+                      + body + ("\r\n--%s--" % boundary).encode()
+                  )
+                  req = urllib.request.Request(
+                      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+                      data=multipart,
+                      headers={"Authorization": "Bearer " + DT,
+                               "Content-Type": "multipart/related; boundary=" + boundary})
+                  resp = json.load(ulopen(req, timeout=60))
+                  globals()["manifest_file_id"] = resp["id"]
+
+          category_folder_cache = {}
+          def category_folder(cat):
+              if cat in category_folder_cache:
+                  return category_folder_cache[cat]
+              existing = next((f for f in frames_children if f["name"] == cat), None)
+              fid = existing["id"] if existing else drive_post(
+                  "https://www.googleapis.com/drive/v3/files",
+                  {"name": cat, "mimeType": "application/vnd.google-apps.folder", "parents": [frames_id]})["id"]
+              category_folder_cache[cat] = fid
+              return fid
+
+          ok, failed = 0, 0
+          for i, f in enumerate(todo):
+              date, title, fid = parse_name(f["name"])
+              title = title_by_id.get(fid) or title
+              full_title = ("%s - %s" % (date, title)) if date else title
+              category = cat_by_id.get(fid, "כללי")
+              out_name = "%s.png" % f["name"].rsplit(".", 1)[0]
+              print("[%d/%d] (%s) %s" % (i + 1, len(todo), category, full_title), flush=True)
+              try:
+                  heb_date = to_hebrew_date(date) if date else None
+                  frame = build_date_pill(category, heb_date)
+                  frame.save("frame_out.png")
+                  cat_folder_id = category_folder(category)
+                  upload_to_drive("frame_out.png", out_name, cat_folder_id, "image/png")
+                  manifest[f["id"]] = {"title": full_title, "category": category, "frame": out_name}
+                  save_manifest()
+                  print("  -> saved:", category + "/" + out_name, flush=True)
+                  ok += 1
+                  os.remove("frame_out.png")
+              except Exception as e:
+                  print("  -> FAILED:", e, flush=True)
+                  failed += 1
+
+          print("frame prep done: ok=%d failed=%d" % (ok, failed), flush=True)
+          PY
