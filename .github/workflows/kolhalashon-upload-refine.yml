@@ -46,6 +46,25 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, json, re, urllib.request, urllib.error, urllib.parse
+          import io, time
+
+          RETRY_WAITS = [20, 40, 60, 80, 100]
+
+          def ulopen(req, *a, **kw):
+              # Drive rate limit: HTTP 403 'rateLimitExceeded' or HTTP 429 -> wait and retry (as in refine_metadata).
+              for attempt in range(6):
+                  try:
+                      return urllib.request.urlopen(req, *a, **kw)
+                  except urllib.error.HTTPError as e:
+                      raw = e.read()
+                      e.fp = io.BytesIO(raw)
+                      body = raw.decode("utf-8", "replace")
+                      limited = e.code == 429 or (e.code == 403 and "ateLimitExceeded" in body)
+                      if not limited or attempt == 5:
+                          raise
+                      wait = RETRY_WAITS[attempt]
+                      print("drive rate limit (HTTP %d), waiting %ds, attempt %d/6" % (e.code, wait, attempt + 1), flush=True)
+                      time.sleep(wait)
           from pyluach import dates as hebdates
 
           def to_hebrew_date(iso_date):
@@ -88,7 +107,7 @@ jobs:
 
           def drive_get(url):
               req = urllib.request.Request(url, headers={"Authorization": "Bearer " + DT})
-              return json.load(urllib.request.urlopen(req, timeout=60))
+              return json.load(ulopen(req, timeout=60))
 
           def yt_get(url):
               req = urllib.request.Request(url, headers={"Authorization": "Bearer " + YT})
@@ -136,7 +155,7 @@ jobs:
               req = urllib.request.Request(
                   "https://www.googleapis.com/drive/v3/files/%s?alt=media" % manifest_file_id,
                   headers={"Authorization": "Bearer " + DT})
-              manifest = json.load(urllib.request.urlopen(req, timeout=60))
+              manifest = json.load(ulopen(req, timeout=60))
           print("already uploaded to youtube:", len(manifest))
 
           def save_manifest():
@@ -146,7 +165,7 @@ jobs:
                       "https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=media" % manifest_file_id,
                       data=body, method="PATCH",
                       headers={"Authorization": "Bearer " + DT, "Content-Type": "application/json; charset=UTF-8"})
-                  urllib.request.urlopen(req, timeout=60)
+                  ulopen(req, timeout=60)
               else:
                   meta = json.dumps({"name": MANIFEST_NAME, "parents": [root_id]}).encode()
                   boundary = "xxxxKolHalashonBoundaryxxxx"
@@ -161,7 +180,7 @@ jobs:
                       data=multipart,
                       headers={"Authorization": "Bearer " + DT,
                                "Content-Type": "multipart/related; boundary=" + boundary})
-                  resp = json.load(urllib.request.urlopen(req, timeout=60))
+                  resp = json.load(ulopen(req, timeout=60))
                   globals()["manifest_file_id"] = resp["id"]
 
           # a video that YouTube accepted the bytes for but then rejected during processing
@@ -304,7 +323,7 @@ jobs:
               req = urllib.request.Request(
                   "https://www.googleapis.com/drive/v3/files/%s?alt=media" % file_id,
                   headers={"Authorization": "Bearer " + DT})
-              with urllib.request.urlopen(req, timeout=600) as r, open(out_path, "wb") as fh:
+              with ulopen(req, timeout=600) as r, open(out_path, "wb") as fh:
                   while True:
                       chunk = r.read(1 << 22)
                       if not chunk:
