@@ -10,6 +10,7 @@ FRAMES = "פריימים מוכנים לעריכה מקומית"
 STYLES = "_רקעים_לפי_סגנון"
 LAYERS = "_רקעי_כיתוב_קטגוריה"
 DEFAULT_BG = "_רקע_קבוע_ללולאה.mp4"
+TRIAL = "_ניסיון רינדור בענן (לא להעלאה)"
 REPORT = "_cloud_render_report.json"
 HELD_PREFIX = "הוחזק"  # finished videos kept back on purpose
 SKIP_CATEGORY = "קצר ולענין"
@@ -242,7 +243,11 @@ def main():
     done = {lesson_id(f["name"]) for f in d.kids(*finished_folders(top))}
     rep_file = next((f for f in top if f["name"] == REPORT), None)
     report = d.read_json(rep_file)
-    todo = plan(frames, done, report, limit)
+    trial, dest = os.environ.get("TRIAL_LESSON") or "", ready
+    if trial:  # full run of one lesson into the trial folder, never into the ready folder
+        dest, todo = one(top, TRIAL)["id"], plan([f for f in frames if f["lesson"] == trial], set(), {}, 1)
+    else:
+        todo = plan(frames, done, report, limit)
     print("lessons with frame=%d, ready=%d, to render this run=%d, listing took %.0fs" % (
         len({f["lesson"] for f in frames}), len(done), len(todo), time.time() - t0), flush=True)
     ok = failed = 0
@@ -260,11 +265,12 @@ def main():
             if layer:
                 d.get(one(layers, layer), "c.mov")
             encode(layer, "out.mp4")
-            if i in {lesson_id(x["name"]) for x in d.kids(ready)}:
-                print("  already in the ready folder, not uploading a second copy", flush=True)
+            if i in {lesson_id(x["name"]) for x in d.kids(dest)}:
+                print("  already in the target folder, not uploading a second copy", flush=True)
             else:
-                d.put(mp3s[i]["name"].rsplit(".", 1)[0] + ".mp4", ready, "out.mp4")
-            report[i] = {"status": "ok", "minutes": round((time.time() - t1) / 60, 1), "at": time.strftime("%Y-%m-%d %H:%M")}
+                d.put(mp3s[i]["name"].rsplit(".", 1)[0] + ".mp4", dest, "out.mp4")
+            if not trial:
+                report[i] = {"status": "ok", "minutes": round((time.time() - t1) / 60, 1), "at": time.strftime("%Y-%m-%d %H:%M")}
             ok += 1
         except DriveBusy:
             print("RESULT " + json.dumps({"ok": ok, "failed": failed, "deferred": len(todo) - ok - failed}), flush=True)
@@ -272,7 +278,8 @@ def main():
         except Exception as e:
             why = str(e)[:200] if isinstance(e, (MissingAsset, BadOutput)) else type(e).__name__
             print("lesson %s FAILED: %s" % (i, why), flush=True)
-            if dry:
+            if dry or trial:
+                failed += 1
                 continue
             report[i] = {"status": "failed", "reason": why, "attempts": report.get(i, {}).get("attempts", 0) + 1,
                          "at": time.strftime("%Y-%m-%d %H:%M")}

@@ -14,6 +14,9 @@ on:
       dry_run:
         description: "true = only list, render and upload nothing"
         default: "false"
+      trial_lesson:
+        description: "lesson id for a full run into the trial folder (never reaches YouTube)"
+        default: ""
 
 permissions:
   contents: read
@@ -39,4 +42,5 @@ jobs:
           DRTOK: ${{ secrets.DRIVE_REFRESH_TOKEN }}
           LIMIT: ${{ github.event.inputs.limit || '5' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          TRIAL_LESSON: ${{ github.event.inputs.trial_lesson }}
         run: python3 tools/render_lessons.py
