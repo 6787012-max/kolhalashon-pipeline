@@ -109,5 +109,24 @@ class Retry(unittest.TestCase):
         self.assertEqual(waits, [])
 
 
+class Trigger(unittest.TestCase):
+    """27/12/2026: workflow_run never fired after the 15:58 UTC upload run."""
+    WF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows")
+
+    def read(self, name):
+        with io.open(os.path.join(self.WF, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_upload_run_starts_render_explicitly(self):
+        text = self.read("kolhalashon-upload-refine.yml")
+        self.assertIn("  start_render:\n    needs: prepare_frames\n", text)
+        job = text.split("  start_render:\n")[1]
+        self.assertIn("actions: write", job)
+        self.assertIn("gh workflow run kolhalashon-render.yml", job)
+
+    def test_render_has_one_trigger_only(self):
+        self.assertNotIn("\n  workflow_run:", self.read("kolhalashon-render.yml"))
+
+
 if __name__ == "__main__":
     unittest.main()

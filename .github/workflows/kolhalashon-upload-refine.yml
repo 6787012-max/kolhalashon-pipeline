@@ -1093,3 +1093,17 @@ jobs:
 
           print("frame prep done: ok=%d failed=%d" % (ok, failed), flush=True)
           PY
+
+  # Starts kolhalashon-render.yml. A workflow_run trigger there never fired
+  # (27/12/2026), so the render is started from here.
+  start_render:
+    needs: prepare_frames
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: start the render workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run kolhalashon-render.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

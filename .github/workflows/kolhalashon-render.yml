@@ -1,11 +1,8 @@
 name: Kol HaLashon - render lessons
 
-# Runs after every upload+refine run (that run also prepares the frames).
+# Started by the start_render job at the end of every upload+refine run.
 # To go back to local rendering: gh workflow disable kolhalashon-render.yml
 on:
-  workflow_run:
-    workflows: ["Kol HaLashon - upload + refine (Yosef's own repo)"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       limit:
