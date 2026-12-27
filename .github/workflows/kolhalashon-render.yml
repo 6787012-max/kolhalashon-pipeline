@@ -1,0 +1,42 @@
+name: Kol HaLashon - render lessons
+
+# Runs after every upload+refine run (that run also prepares the frames).
+# To go back to local rendering: gh workflow disable kolhalashon-render.yml
+on:
+  workflow_run:
+    workflows: ["Kol HaLashon - upload + refine (Yosef's own repo)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max lessons this run"
+        default: "5"
+      dry_run:
+        description: "true = only list, render and upload nothing"
+        default: "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kolhalashon-render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: tests
+        run: python3 tools/test_render_lessons.py
+      - name: ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+      - name: render
+        env:
+          DCID: ${{ secrets.DRIVE_CLIENT_ID }}
+          DCSEC: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          DRTOK: ${{ secrets.DRIVE_REFRESH_TOKEN }}
+          LIMIT: ${{ github.event.inputs.limit || '5' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: python3 tools/render_lessons.py
