@@ -11,6 +11,7 @@ STYLES = "_רקעים_לפי_סגנון"
 LAYERS = "_רקעי_כיתוב_קטגוריה"
 DEFAULT_BG = "_רקע_קבוע_ללולאה.mp4"
 REPORT = "_cloud_render_report.json"
+HELD_PREFIX = "הוחזק"  # finished videos kept back on purpose
 SKIP_CATEGORY = "קצר ולענין"
 API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
@@ -85,6 +86,8 @@ def plan(frames, done, report, limit):
             by_lesson[f["lesson"]] = f
 
     def gave_up(i):
+        if report.get(i, {}).get("status") == "hold":  # waits for a person's decision
+            return True
         return report.get(i, {}).get("attempts", 0) >= MAX_ATTEMPTS and report[i].get("status") == "failed"
     return [f for i, f in by_lesson.items() if i not in skip and i not in done and not gave_up(i)][:limit]
 
@@ -184,6 +187,10 @@ def lesson_id(name):
     return m.group(1) if m else None
 
 
+def finished_folders(top):
+    return [f["id"] for f in top if f["mimeType"] == FOLDER and (f["name"] == READY or f["name"].startswith(HELD_PREFIX))]
+
+
 def one(files, name):
     f = next((x for x in files if x["name"] == name), None)
     if not f:
@@ -232,7 +239,7 @@ def main():
               for f in d.kids(*cats) if f["name"].lower().endswith(".png") and lesson_id(f["name"]) in mp3s]
     frames = [f for f in frames if f["lesson"]]
     styles, layers = d.kids(one(top, STYLES)["id"]), d.kids(one(top, LAYERS)["id"])
-    done = {lesson_id(f["name"]) for f in d.kids(ready)}
+    done = {lesson_id(f["name"]) for f in d.kids(*finished_folders(top))}
     rep_file = next((f for f in top if f["name"] == REPORT), None)
     report = d.read_json(rep_file)
     todo = plan(frames, done, report, limit)

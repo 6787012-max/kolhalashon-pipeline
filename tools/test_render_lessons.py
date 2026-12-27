@@ -60,6 +60,15 @@ class Plan(unittest.TestCase):
         rep = {"5": {"status": "failed", "attempts": r.MAX_ATTEMPTS}, "6": {"status": "failed", "attempts": 1}}
         self.assertEqual(r.plan([frame("כללי", "5"), frame("כללי", "6")], set(), rep, 9), [frame("כללי", "6")])
 
+    def test_lesson_waiting_for_a_decision_is_not_rendered(self):
+        self.assertEqual(r.plan([frame("כללי", "7")], set(), {"7": {"status": "hold", "reason": "x"}}, 9), [])
+
+    def test_held_folder_counts_as_done(self):
+        top = [{"id": "a", "name": r.READY, "mimeType": r.FOLDER},
+               {"id": "b", "name": "הוחזק - יש גרסה מונפשת (קצר ולענין)", "mimeType": r.FOLDER},
+               {"id": "c", "name": "_תמלולים", "mimeType": r.FOLDER}]
+        self.assertEqual(r.finished_folders(top), ["a", "b"])
+
     def test_limit(self):
         self.assertEqual(len(r.plan([frame("כללי", str(i)) for i in range(9)], set(), {}, 3)), 3)
 
